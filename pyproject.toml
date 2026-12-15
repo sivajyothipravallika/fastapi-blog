@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
     "fastapi[standard]>=0.168.0",
+    "sqlalchemy>=2.1.10",
 ]
 [tool.fastapi]
 entrypoint = "main:app"
