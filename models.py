@@ -1,10 +1,22 @@
 from __future__ import annotations
 from datetime import UTC, datetime
+from pathlib import Path
+from urllib.parse import quote
 
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database import Base
+
+
+PROFILE_PICTURES_DIR = Path("media/profile_pics")
+DEFAULT_PROFILE_IMAGE = "/static/profile_pics/default.jpg"
+
+
+def profile_picture_exists(filename: str) -> bool:
+    if not filename or "/" in filename or "\\" in filename or "\x00" in filename:
+        return False
+    return (PROFILE_PICTURES_DIR / filename).is_file()
 
 
 class User(Base):
@@ -19,13 +31,13 @@ class User(Base):
         default=None,
     )
 
-    posts: Mapped[list[Post]] = relationship(back_populates="author")
+    posts: Mapped[list[Post]] = relationship(back_populates="author", cascade="all, delete-orphan")
 
     @property
     def image_path(self) -> str:
-        if self.image_file:
-            return f"/media/profile_pics/{self.image_file}"
-        return "/static/profile_pics/default.jpg"
+        if self.image_file and profile_picture_exists(self.image_file):
+            return f"/media/profile_pics/{quote(self.image_file, safe='')}"
+        return DEFAULT_PROFILE_IMAGE
 
 
 class Post(Base):
