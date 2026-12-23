@@ -1,20 +1,18 @@
 from typing import Annotated
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile
 from sqlalchemy import Select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from PIL import UnidentifiedImageError
+from starlette.concurrency import run_in_threadpool
+from image_utils import delete_profile_image, process_profile_image
 
 import models
 from database import get_db
 from schemas import UserCreate, UserUpdate, PostResponse, UserPublic, UserPrivate, Token
 from datetime import timedelta
 from fastapi.security import OAuth2PasswordRequestForm
-from auth import (
-    create_access_token,
-    hash_password,
-    verify_password,
-    CurrentUser
-)
+from auth import create_access_token, hash_password, verify_password, CurrentUser
 from config import settings
 
 router = APIRouter()
@@ -23,7 +21,9 @@ router = APIRouter()
 @router.post("", response_model=UserPrivate, status_code=status.HTTP_201_CREATED)
 async def create_user(user: UserCreate, db: Annotated[AsyncSession, Depends(get_db)]):
     result = await db.execute(
-        Select(models.User).where(func.lower(models.User.username) == user.username.lower())
+        Select(models.User).where(
+            func.lower(models.User.username) == user.username.lower()
+        )
     )
     existing_user = result.scalars().first()
 
@@ -47,7 +47,7 @@ async def create_user(user: UserCreate, db: Annotated[AsyncSession, Depends(get_
     new_user = models.User(
         username=user.username,
         email=user.email.lower(),
-        password_hash=hash_password(user.password)
+        password_hash=hash_password(user.password),
     )
     db.add(new_user)
     await db.commit()
@@ -56,7 +56,10 @@ async def create_user(user: UserCreate, db: Annotated[AsyncSession, Depends(get_
 
 
 @router.post("/token", response_model=Token)
-async def login_for_access_token(form_data: Annotated[OAuth2PasswordRequestForm, Depends()], db: Annotated[AsyncSession, Depends(get_db)]):
+async def login_for_access_token(
+    form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
     # look up user by email (case-insensitive)
     # note: OAuth2PasswordRequestForm uses "username" field, but we treat it as email
     result = await db.execute(
@@ -72,14 +75,13 @@ async def login_for_access_token(form_data: Annotated[OAuth2PasswordRequestForm,
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
-            headers={"WWW-Authenticate":"Bearer"}
+            headers={"WWW-Authenticate": "Bearer"},
         )
-    
+
     # create access token with user id as subject
     access_token_expires = timedelta(minutes=settings.access_token_expire_minutes)
     access_token = create_access_token(
-        data={"sub": str(user.id)},
-        expires_delta = access_token_expires
+        data={"sub": str(user.id)}, expires_delta=access_token_expires
     )
     return Token(access_token=access_token, token_type="bearer")
 
@@ -132,22 +134,30 @@ async def get_user_posts(user_id: int, db: Annotated[AsyncSession, Depends(get_d
 
 @router.patch("/{user_id}", response_model=UserPrivate)
 async def update_user(
-    user_id: int, user_update: UserUpdate, current_user: CurrentUser, db: Annotated[AsyncSession, Depends(get_db)]
+    user_id: int,
+    user_update: UserUpdate,
+    current_user: CurrentUser,
+    db: Annotated[AsyncSession, Depends(get_db)],
 ):
     if user_id != current_user.id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Not authorized to update this user"
-            )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to update this user",
+        )
     result = await db.execute(Select(models.User).where(models.User.id == user_id))
     user = result.scalars().first()
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
         )
-    if user_update.username is not None and user_update.username.lower() != user.username.lower():
+    if (
+        user_update.username is not None
+        and user_update.username.lower() != user.username.lower()
+    ):
         result = await db.execute(
-            Select(models.User).where(func.lower(models.User.username) == user_update.username.lower())
+            Select(models.User).where(
+                func.lower(models.User.username) == user_update.username.lower()
+            )
         )
         existing_user = result.scalars().first()
         if existing_user:
@@ -155,9 +165,14 @@ async def update_user(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Username already exists",
             )
-    if user_update.email is not None and user_update.email.lower() != user.email.lower():
+    if (
+        user_update.email is not None
+        and user_update.email.lower() != user.email.lower()
+    ):
         result = await db.execute(
-            Select(models.User).where(func.lower(models.User.email) == user_update.email.lower())
+            Select(models.User).where(
+                func.lower(models.User.email) == user_update.email.lower()
+            )
         )
         existing_email = result.scalars().first()
         if existing_email:
@@ -165,19 +180,6 @@ async def update_user(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Email already registered",
             )
-    if "image_file" in user_update.model_fields_set:
-        image_file = user_update.image_file
-        if image_file in (
-            models.DEFAULT_PROFILE_IMAGE,
-            models.DEFAULT_PROFILE_IMAGE.lstrip("/"),
-        ):
-            image_file = None
-        if image_file is not None and not models.profile_picture_exists(image_file):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Use the filename of an existing profile image in media/profile_pics/",
-            )
-        user.image_file = image_file
 
     if user_update.username is not None:
         user.username = user_update.username
@@ -190,17 +192,97 @@ async def update_user(
 
 
 @router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_user(user_id: int, current_user: CurrentUser, db: Annotated[AsyncSession, Depends(get_db)]):
+async def delete_user(
+    user_id: int,
+    current_user: CurrentUser,
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
     if user_id != current_user.id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Not authorized to delete this post"
-            )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to delete this post",
+        )
     result = await db.execute(Select(models.User).where(models.User.id == user_id))
     user = result.scalars().first()
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
         )
+
+    old_filename = user.image_file
+    
     await db.delete(user)
     await db.commit()
+
+    if old_filename:
+        delete_profile_image(old_filename)
+
+@router.patch("/{user_id}/picture", response_model=UserPrivate)
+async def upload_profile_picture(
+    user_id: int,
+    file: UploadFile,
+    current_user: CurrentUser,
+    db: Annotated[AsyncSession, Depends(get_db)]
+):
+    if current_user.id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized t update this user's picture"
+        )
+
+    content = await file.read()
+
+    if len(content) > settings.max_upload_size_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"File too large. Maximum size is {settings.max_upload_size_bytes // (1024 * 1024)}MB"
+        )
+    try:
+        new_filename = await run_in_threadpool(process_profile_image, content)
+    except UnidentifiedImageError as err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid image file. Please upload a valid image (JPEG, PNG, GIF, WebP)."
+        ) from err
+
+    old_filename = current_user.image_file
+
+    current_user.image_file = new_filename
+    await db.commit()
+    await db.refresh(current_user)
+
+    if old_filename:
+        delete_profile_image(old_filename)
+
+    return current_user
+
+
+@router.delete("/{user_id}/picture", response_model=UserPrivate)
+async def delete_user_picture(
+    user_id: int,
+    current_user: CurrentUser,
+    db: Annotated[AsyncSession, Depends(get_db)]
+):
+    if current_user.id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to delete this user's picture"
+        )
+
+    old_filename = current_user.image_file
+
+    if old_filename is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No profile picture to delete"
+        )
+
+    current_user.image_file = None
+    await db.commit()
+    await db.refresh(current_user)
+
+    delete_profile_image(old_filename)
+    
+    return current_user
+
+
