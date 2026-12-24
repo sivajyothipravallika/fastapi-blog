@@ -6,3 +6,5 @@ __pycache__/
 .runtime/agent-hooks/
 snippets.txt
 .env
+populate_images/
+media/
