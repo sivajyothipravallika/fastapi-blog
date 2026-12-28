@@ -22,12 +22,12 @@ from routers import users, posts
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # startup
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    yield
-    # shutdown
-    await engine.dispose()
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        yield
+    finally:
+        await engine.dispose()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -58,7 +58,14 @@ async def home(request: Request, db: Annotated[AsyncSession, Depends(get_db)]):
     has_more = len(posts) < total
 
     return templates.TemplateResponse(
-        request, "home.html", {"posts": posts, "title": "Home", "limit": settings.posts_per_page, "has_more":has_more}
+        request,
+        "home.html",
+        {
+            "posts": posts,
+            "title": "Home",
+            "limit": settings.posts_per_page,
+            "has_more": has_more,
+        },
     )
 
 
@@ -118,27 +125,38 @@ async def user_posts_page(
 
 @app.get("/login", include_in_schema=False)
 async def login_page(request: Request):
-    return templates.TemplateResponse(
-        request,
-        "login.html",
-        {"title":"Login"}
-    )
+    return templates.TemplateResponse(request, "login.html", {"title": "Login"})
+
 
 @app.get("/register", include_in_schema=False)
 async def register_page(request: Request):
-    return templates.TemplateResponse(
-        request,
-        "register.html",
-        {"title":"Register"}
-    )
+    return templates.TemplateResponse(request, "register.html", {"title": "Register"})
+
 
 @app.get("/account", include_in_schema=False)
 async def account_page(request: Request):
+    return templates.TemplateResponse(request, "account.html", {"title": "Account"})
+
+
+@app.get("/forgot-password", include_in_schema=False)
+async def forgot_password_page(request: Request):
     return templates.TemplateResponse(
         request,
-        "account.html",
-        {"title":"Account"}
+        "forgot_password.html",
+        {"title": "Forgot Password"},
     )
+
+
+@app.get("/reset-password", include_in_schema=False)
+async def reset_password_page(request: Request):
+    response = templates.TemplateResponse(
+        request,
+        "reset_password.html",
+        {"title": "Reset Password"},
+    )
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
 
 @app.exception_handler(StarletteHTTPException)
 async def general_http_exception_handler(

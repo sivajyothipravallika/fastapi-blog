@@ -1,6 +1,6 @@
 # FastAPI Blog
 
-A learning project that serves blog posts through Jinja2 templates and a JSON API. Use it to revisit modular routing with FastAPI's `APIRouter`, async SQLAlchemy, Pydantic validation, frontend forms, JWT authentication, ownership-based authorization, profile picture uploads with Pillow, and offset pagination.
+A learning project that serves blog posts through Jinja2 templates and a JSON API. Use it to revisit modular routing with FastAPI's `APIRouter`, async SQLAlchemy, Pydantic validation, frontend forms, JWT authentication, ownership-based authorization, profile picture uploads with Pillow, offset pagination, and email-based password reset.
 
 ## Run locally
 
@@ -24,21 +24,22 @@ POSTS_PER_PAGE=10
 Only `SECRET_KEY` is required. The other values shown are the defaults, including a 30-minute access token lifetime, a 5 MiB image upload limit, and 10 posts per batch. Set `POSTS_PER_PAGE` between 1 and 100 to change the initial HTML batch size and the default API limit.
 
 ```bash
+mkdir -p media/profile_pics
 uv run fastapi dev
 ```
 
 Open [the blog](http://127.0.0.1:8000/), [the registration page](http://127.0.0.1:8000/register), or [the interactive API docs](http://127.0.0.1:8000/docs). The JSON endpoints are grouped under the `users` and `posts` tags.
 
-The app opens `blog.db` in the working directory and creates the `users` and `posts` tables during startup if they are missing. A fresh database starts empty. Existing databases from before the authentication chapter need the new `users.password_hash` column and valid password hashes. `create_all()` creates missing tables and leaves existing schemas as they are.
+The app opens `blog.db` in the working directory and creates the `users`, `posts`, and `password_reset_tokens` tables during startup if they are missing. A fresh database starts empty. Existing databases from before the authentication chapter need the new `users.password_hash` column and valid password hashes. `create_all()` creates missing tables and leaves existing schemas as they are.
 
 ## Using the blog
 
 - Register with a unique username, email address, and password of at least eight characters.
 - Log in with your email and password. The navigation displays your account and the Create Post button after login.
+- Select **Forgot your password?** on the login page to request a reset link. Email delivery requires [SMTP configuration](#smtp-configuration).
 - Create posts using the modal in the navigation. The home and author pages show the newest posts first. Select **Load More Posts** to append the next batch.
-- Visit [Account Settings](http://127.0.0.1:8000/account) to update your username or email, preview and upload a profile picture, log out, or delete your account. An unauthenticated visitor is redirected to login by JavaScript.
+- Visit **Account Settings** to update your username or email, change your password, preview and upload a profile picture, log out, or delete your account. The page redirects unauthenticated visitors to login. [Open Account Settings](http://127.0.0.1:8000/account)
 - Open a post to read it and follow the author link. Signed-in authors can edit or delete their own posts from the detail page.
-- Password change remains a disabled placeholder in Account Settings.
 
 ## Routes
 
@@ -53,6 +54,8 @@ These routes are hidden from the OpenAPI schema with `include_in_schema=False`.
 | `GET` | `/users/{user_id}/posts` | Shows a user's latest posts with a Load More button when another batch is available |
 | `GET` | `/register` | Registration form |
 | `GET` | `/login` | Login form |
+| `GET` | `/forgot-password` | Form to request a password reset email |
+| `GET` | `/reset-password?token=…` | Form to set a new password with the emailed token |
 | `GET` | `/account` | Account Settings |
 
 ### JSON API
@@ -63,12 +66,15 @@ Routes marked **Bearer** require an access token in the `Authorization` header. 
 | --- | --- | --- | --- |
 | `POST` | `/api/users` | Public | Registers a user (`201`) |
 | `POST` | `/api/users/token` | Public | Verifies credentials and returns a JWT |
+| `POST` | `/api/users/forgot-password` | Public | Accepts `email` and returns a generic confirmation (`202`) |
+| `POST` | `/api/users/reset-password` | Reset token | Accepts `token` and `new_password` and sets a new password (`200`) |
 | `GET` | `/api/users/me` | Bearer | Returns the authenticated user's private profile |
+| `PATCH` | `/api/users/me/password` | Bearer | Verifies `current_password` and sets `new_password` (`200`) |
 | `GET` | `/api/users` | Public | Lists public user profiles |
 | `GET` | `/api/users/{user_id}` | Public | Returns a public user profile |
 | `GET` | `/api/users/{user_id}/posts` | Public | Returns a page of a user's posts, newest first (`404` for an unknown user) |
 | `PATCH` | `/api/users/{user_id}` | Bearer, owner | Updates username or email |
-| `DELETE` | `/api/users/{user_id}` | Bearer, owner | Deletes the account, its posts, and its custom picture (`204`) |
+| `DELETE` | `/api/users/{user_id}` | Bearer, owner | Deletes the account, its posts, reset tokens, and custom picture (`204`) |
 | `PATCH` | `/api/users/{user_id}/picture` | Bearer, owner | Uploads or replaces a profile picture |
 | `DELETE` | `/api/users/{user_id}/picture` | Bearer, owner | Removes the custom picture and returns the updated profile |
 | `GET` | `/api/posts` | Public | Returns a page of posts, newest first |
@@ -112,9 +118,9 @@ curl -i 'http://127.0.0.1:8000/api/users/1/posts?skip=2&limit=2'
 
 ### Seed data for pagination
 
-[`populate_db.py`](populate_db.py) loads six sample users, 44 dated posts, and profile images from [`populate_images/`](populate_images/). It calls the API in-process. For a fresh database, start the app once to create the tables, then stop it before running the script.
+[`populate_db.py`](populate_db.py) creates missing tables and loads six sample users and 44 dated posts through the API in-process. It also uploads any matching sample images available in the local `populate_images/` directory.
 
-**Use a disposable local database.** The script clears existing users and posts in `blog.db` and deletes the files in `media/profile_pics/` except `.gitkeep`.
+**Use a disposable local database.** The script clears existing users, posts, and password reset tokens in `blog.db` and deletes the files in `media/profile_pics/` except `.gitkeep`.
 
 ```bash
 uv run python populate_db.py
@@ -132,6 +138,51 @@ With the default page size, the seeded home feed starts with 10 posts and ends w
 - `UserPublic` exposes `id`, `username`, `image_file`, and `image_path`. `UserPrivate` adds `email` and is returned for registration, the current user's profile, and account updates. Post responses include `id`, `title`, `content`, `user_id`, `date_posted`, and a nested public `author` profile.
 
 Post creation and full replacement require only `title` and `content`. The logged-in user becomes the author of a new post. The author retains ownership when the post is updated. A partial update applies the fields supplied in the request. Deleting a user also deletes their authored posts through the SQLAlchemy relationship cascade.
+
+## Password reset and change
+
+1. Submit an email address from **Forgot Password**. The endpoint returns the same `202 Accepted` message for registered and unregistered addresses.
+2. For a registered address, the app replaces any existing reset tokens with a new random token. It stores the token's SHA-256 digest and expiry in `password_reset_tokens`, then queues an email containing the reset link in a FastAPI background task.
+3. Open the link and enter a new password of at least eight characters. The browser reads the token from the URL and submits it with the new password. The page sends `Referrer-Policy: no-referrer`.
+4. A successful reset stores the new Argon2 password hash and clears the account's reset tokens. Invalid, expired, or previously used tokens return `400`. The reset form returns the user to login after confirmation.
+
+Signed-in users can use **Change Password** in Account Settings. The endpoint requires a bearer token and the current password, and returns `400` if the current password is incorrect. A successful change also clears any pending reset tokens. Existing JWT access tokens expire on their original schedule.
+
+### SMTP configuration
+
+Add these settings to `.env` and adjust them for your SMTP server. The values below are the application defaults.
+
+```dotenv
+RESET_TOKEN_EXPIRE_MINUTES=60
+FRONTEND_URL=http://localhost:8000
+MAIL_SERVER=localhost
+MAIL_PORT=587
+MAIL_USERNAME=
+MAIL_PASSWORD=
+MAIL_FROM=noreply@example.com
+MAIL_USE_TLS=true
+```
+
+Set `FRONTEND_URL` to the base URL recipients use to reach the app, without a trailing slash. Reset emails link to `/reset-password?token=…` on that host. `MAIL_USE_TLS` controls SMTP STARTTLS. Leave the username and password blank for a local mail catcher that accepts unauthenticated SMTP, and use its port and TLS settings. A `202 Accepted` response acknowledges the reset request. Email delivery runs after the response.
+
+### Try the password API
+
+Use an account and mailbox reserved for local testing. Replace the email, reset token, and access token in the examples. Sign in with the reset password to get the access token for the final request.
+
+```bash
+curl -i http://127.0.0.1:8000/api/users/forgot-password \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"siva@example.com"}'
+
+curl -i http://127.0.0.1:8000/api/users/reset-password \
+  -H 'Content-Type: application/json' \
+  -d '{"token":"token-from-email","new_password":"example-reset-password"}'
+
+curl -i -X PATCH http://127.0.0.1:8000/api/users/me/password \
+  -H 'Authorization: Bearer access-token-from-login' \
+  -H 'Content-Type: application/json' \
+  -d '{"current_password":"example-reset-password","new_password":"example-changed-password"}'
+```
 
 ## Profile picture uploads
 
@@ -155,17 +206,18 @@ Users with no custom picture, or whose saved image file is missing, use `/static
 ## How the app fits together
 
 - [`main.py`](main.py) creates the application, manages database startup and shutdown, mounts static files and media, includes routers, renders HTML pages, and handles global HTTP and validation errors.
-- [`routers/users.py`](routers/users.py) handles registration, login, user CRUD, user-post queries, and picture upload and removal.
+- [`routers/users.py`](routers/users.py) handles registration, login, password reset and change, user CRUD, user-post queries, and picture upload and removal.
 - [`routers/posts.py`](routers/posts.py) handles post CRUD with authentication and ownership checks.
-- [`auth.py`](auth.py) provides password hashing, JWT creation and verification, and the current-user dependency.
-- [`config.py`](config.py) loads JWT, upload, and page-size settings from the environment using Pydantic Settings.
+- [`auth.py`](auth.py) provides password hashing, JWT creation and verification, reset token generation and hashing, and the current-user dependency.
+- [`config.py`](config.py) loads JWT, upload, pagination, and password reset email settings using Pydantic Settings.
+- [`email_utils.py`](email_utils.py) renders the reset email from [`templates/email/password_reset.html`](templates/email/password_reset.html) and sends it through `aiosmtplib`.
 - [`image_utils.py`](image_utils.py) processes uploaded images, generates filenames, saves JPEGs, and removes old files.
 - [`database.py`](database.py) configures the async SQLite engine and provides a request-scoped `AsyncSession`.
-- [`models.py`](models.py) defines the `User` and `Post` tables, password hashes, user-post relationships, and the computed profile image path. New posts get a UTC timestamp.
-- [`schemas.py`](schemas.py) defines request validation, public and private user responses, post responses, the pagination response, and token responses.
-- [`templates/`](templates/) contains the home, detail, author, registration, login, account, and error pages. [`layout.html`](templates/layout.html) contains shared navigation, the theme switcher, and the Create Post modal.
+- [`models.py`](models.py) defines `User`, `Post`, and `PasswordResetToken`, along with the computed profile image path. New posts get a UTC timestamp. Deleting a user cascades to their posts and reset tokens.
+- [`schemas.py`](schemas.py) defines request validation, including password reset and change payloads, and the user, post, pagination, and token responses.
+- [`templates/`](templates/) contains the home, detail, author, registration, login, account, password recovery, and error pages. [`layout.html`](templates/layout.html) contains shared navigation, the theme switcher, and the Create Post modal.
 - [`static/js/auth.js`](static/js/auth.js) handles browser token storage and current-user requests. [`static/js/utils.js`](static/js/utils.js) provides shared modal and error utilities, HTML text escaping, and date formatting for dynamically appended posts.
-- [`pyproject.toml`](pyproject.toml) declares FastAPI, `sqlalchemy[asyncio]`, `aiosqlite`, `pwdlib[argon2]`, `pyjwt`, `pydantic-settings`, `pillow`, and the `main:app` entry point. [`uv.lock`](uv.lock) records the resolved dependencies.
+- [`pyproject.toml`](pyproject.toml) declares FastAPI, `sqlalchemy[asyncio]`, `aiosqlite`, `pwdlib[argon2]`, `pyjwt`, `pydantic-settings`, `pillow`, `aiosmtplib`, and the `main:app` entry point. [`uv.lock`](uv.lock) records the resolved dependencies.
 
 ## Modular routing
 
@@ -204,6 +256,10 @@ posts = result.scalars().all()
 After creating or updating a post, the handlers commit and explicitly reload the author relationship with `await db.refresh(post, attribute_names=["author"])`.
 
 ## Known issues
+
+### Reset email delivery and expiry text
+
+`send_email()` currently calls SMTP twice for messages with HTML, so a reset request can deliver two copies of the same link. The email also says the link expires in one hour even when `RESET_TOKEN_EXPIRE_MINUTES` specifies a different lifetime.
 
 ### Post PATCH with `null` returns `500`
 
