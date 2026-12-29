@@ -8,3 +8,5 @@ snippets.txt
 .env
 populate_images/
 media/
+alembic/
+alembic.ini

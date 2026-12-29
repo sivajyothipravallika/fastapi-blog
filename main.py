@@ -14,7 +14,7 @@ from sqlalchemy import Select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 import models
-from database import Base, engine, get_db
+from database import engine, get_db
 from typing import Annotated
 from config import settings
 from routers import users, posts
@@ -22,12 +22,9 @@ from routers import users, posts
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        yield
-    finally:
-        await engine.dispose()
+    yield
+    # shutdown
+    await engine.dispose()
 
 
 app = FastAPI(lifespan=lifespan)
