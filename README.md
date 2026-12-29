@@ -1,36 +1,96 @@
 # FastAPI Blog
 
-A learning project that serves blog posts through Jinja2 templates and a JSON API. Use it to revisit modular routing with FastAPI's `APIRouter`, async SQLAlchemy, Pydantic validation, frontend forms, JWT authentication, ownership-based authorization, profile picture uploads with Pillow, offset pagination, and email-based password reset.
+A learning project that serves blog posts through Jinja2 templates and a JSON API. Use it to revisit modular routing with FastAPI's `APIRouter`, async SQLAlchemy with PostgreSQL, Alembic migrations, Pydantic validation, frontend forms, JWT authentication, ownership-based authorization, profile picture uploads with Pillow, offset pagination, and email-based password reset.
 
 ## Run locally
 
-From the project root, use `uv` with Python 3.14 or newer.
+You’ll need a running PostgreSQL server and `uv` with Python 3.14 or newer. Run the application commands from the project root.
 
 ```bash
 uv sync --locked
 uv run python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-Generate a secret key with the command above and set it in a local `.env` file. The application loads settings from this file, which is ignored by Git.
+Create an empty PostgreSQL database owned by a login role. For example, with the PostgreSQL CLI connected as a role that can create roles and databases, run the following. Enter the new login role’s password when prompted.
+
+```bash
+createuser --pwprompt fastapi_blog
+createdb --owner=fastapi_blog fastapi_blog
+```
+
+Set the generated secret key and the database connection URL in a local `.env` file. Use the credentials, host, port, and database name for your PostgreSQL instance. Git ignores this file.
 
 ```dotenv
 SECRET_KEY=your_generated_secret_key
+DATABASE_URL=postgresql+psycopg://fastapi_blog:your_database_password@127.0.0.1:5432/fastapi_blog
 ALGORITHM=HS256
 ACCESS_TOKEN_EXPIRE_MINUTES=30
 MAX_UPLOAD_SIZE_BYTES=5242880
 POSTS_PER_PAGE=10
 ```
 
-Only `SECRET_KEY` is required. The other values shown are the defaults, including a 30-minute access token lifetime, a 5 MiB image upload limit, and 10 posts per batch. Set `POSTS_PER_PAGE` between 1 and 100 to change the initial HTML batch size and the default API limit.
+`SECRET_KEY` and `DATABASE_URL` are required. The `postgresql+psycopg://` scheme selects Psycopg for SQLAlchemy's async engine. The other values shown are defaults. Set `POSTS_PER_PAGE` between 1 and 100 to change the initial HTML batch size and the default API limit.
+
+Apply the database migrations before starting the app. For a fresh checkout, follow [Initialize Alembic locally](#initialize-alembic-locally) first.
 
 ```bash
 mkdir -p media/profile_pics
+uv run alembic upgrade head
 uv run fastapi dev
 ```
 
 Open [the blog](http://127.0.0.1:8000/), [the registration page](http://127.0.0.1:8000/register), or [the interactive API docs](http://127.0.0.1:8000/docs). The JSON endpoints are grouped under the `users` and `posts` tags.
 
-The app opens `blog.db` in the working directory and creates the `users`, `posts`, and `password_reset_tokens` tables during startup if they are missing. A fresh database starts empty. Existing databases from before the authentication chapter need the new `users.password_hash` column and valid password hashes. `create_all()` creates missing tables and leaves existing schemas as they are.
+Alembic manages schema creation and updates. A fresh PostgreSQL database starts with empty application tables after migration. Data from the former SQLite `blog.db` requires a separate import.
+
+## Database migrations
+
+Alembic reads `DATABASE_URL` from the same settings as the app and uses SQLAlchemy's `Base.metadata` for migration autogeneration. The chapter’s local migration history has two revisions.
+
+| Revision | Change |
+| --- | --- |
+| `6f9a0d8bee45` | Creates `users`, `posts`, and `password_reset_tokens` with their indexes and constraints |
+| `312786f8992b` | Adds a required integer `posts.likes` column with a database default of `0` for existing and new posts |
+
+`likes` is a database field in this chapter. The public post response schema excludes it.
+
+```bash
+uv run alembic current
+uv run alembic history
+```
+
+When changing a model, generate a revision with `uv run alembic revision --autogenerate -m "describe the schema change"`. Review the generated file in [`alembic/versions/`](alembic/versions/), then apply it with `uv run alembic upgrade head`.
+
+### Initialize Alembic locally
+
+Git ignores `alembic.ini` and `alembic/`. If those files are missing and `DATABASE_URL` points to a new, empty database, initialize the async migration environment from the project root.
+
+```bash
+uv run alembic init -t async alembic
+```
+
+Add these imports to the generated `alembic/env.py`.
+
+```python
+import models
+from config import settings
+from database import Base
+```
+
+Immediately after `config = context.config`, set the migration URL.
+
+```python
+config.set_main_option("sqlalchemy.url", settings.database_url)
+```
+
+Replace `target_metadata = None` with `target_metadata = Base.metadata`. Generate and review the initial revision, then apply it.
+
+```bash
+uv run alembic revision --autogenerate -m "initial schema"
+uv run alembic upgrade head
+```
+
+This initial revision includes `posts.likes` because it is generated from the current models. For a database with an existing Alembic version, use the migration files that match its history.
 
 ## Using the blog
 
@@ -118,11 +178,12 @@ curl -i 'http://127.0.0.1:8000/api/users/1/posts?skip=2&limit=2'
 
 ### Seed data for pagination
 
-[`populate_db.py`](populate_db.py) creates missing tables and loads six sample users and 44 dated posts through the API in-process. It also uploads any matching sample images available in the local `populate_images/` directory.
+[`populate_db.py`](populate_db.py) loads six sample users and 44 dated posts through the API in-process. It also uploads any matching sample images available in the local `populate_images/` directory.
 
-**Use a disposable local database.** The script clears existing users, posts, and password reset tokens in `blog.db` and deletes the files in `media/profile_pics/` except `.gitkeep`.
+**Point `DATABASE_URL` at a disposable local database before seeding.** The script clears its users, posts, and password reset tokens and deletes files in `media/profile_pics/` except `.gitkeep`. Apply the schema migrations first.
 
 ```bash
+uv run alembic upgrade head
 uv run python populate_db.py
 ```
 
@@ -145,6 +206,8 @@ Post creation and full replacement require only `title` and `content`. The logge
 2. For a registered address, the app replaces any existing reset tokens with a new random token. It stores the token's SHA-256 digest and expiry in `password_reset_tokens`, then queues an email containing the reset link in a FastAPI background task.
 3. Open the link and enter a new password of at least eight characters. The browser reads the token from the URL and submits it with the new password. The page sends `Referrer-Policy: no-referrer`.
 4. A successful reset stores the new Argon2 password hash and clears the account's reset tokens. Invalid, expired, or previously used tokens return `400`. The reset form returns the user to login after confirmation.
+
+PostgreSQL returns reset token expiry timestamps with timezone information. The reset handler compares them directly with the current UTC time.
 
 Signed-in users can use **Change Password** in Account Settings. The endpoint requires a bearer token and the current password, and returns `400` if the current password is incorrect. A successful change also clears any pending reset tokens. Existing JWT access tokens expire on their original schedule.
 
@@ -205,19 +268,20 @@ Users with no custom picture, or whose saved image file is missing, use `/static
 
 ## How the app fits together
 
-- [`main.py`](main.py) creates the application, manages database startup and shutdown, mounts static files and media, includes routers, renders HTML pages, and handles global HTTP and validation errors.
+- [`main.py`](main.py) creates the application, disposes of the database engine at shutdown, mounts static files and media, includes routers, renders HTML pages, and handles global HTTP and validation errors.
 - [`routers/users.py`](routers/users.py) handles registration, login, password reset and change, user CRUD, user-post queries, and picture upload and removal.
 - [`routers/posts.py`](routers/posts.py) handles post CRUD with authentication and ownership checks.
 - [`auth.py`](auth.py) provides password hashing, JWT creation and verification, reset token generation and hashing, and the current-user dependency.
-- [`config.py`](config.py) loads JWT, upload, pagination, and password reset email settings using Pydantic Settings.
+- [`config.py`](config.py) loads database, JWT, upload, pagination, and password reset email settings using Pydantic Settings.
 - [`email_utils.py`](email_utils.py) renders the reset email from [`templates/email/password_reset.html`](templates/email/password_reset.html) and sends it through `aiosmtplib`.
 - [`image_utils.py`](image_utils.py) processes uploaded images, generates filenames, saves JPEGs, and removes old files.
-- [`database.py`](database.py) configures the async SQLite engine and provides a request-scoped `AsyncSession`.
+- [`database.py`](database.py) creates the async engine from `DATABASE_URL` and provides a request-scoped `AsyncSession`.
+- [`alembic/env.py`](alembic/env.py) configures async migrations using the application's database URL and model metadata.
 - [`models.py`](models.py) defines `User`, `Post`, and `PasswordResetToken`, along with the computed profile image path. New posts get a UTC timestamp. Deleting a user cascades to their posts and reset tokens.
 - [`schemas.py`](schemas.py) defines request validation, including password reset and change payloads, and the user, post, pagination, and token responses.
 - [`templates/`](templates/) contains the home, detail, author, registration, login, account, password recovery, and error pages. [`layout.html`](templates/layout.html) contains shared navigation, the theme switcher, and the Create Post modal.
 - [`static/js/auth.js`](static/js/auth.js) handles browser token storage and current-user requests. [`static/js/utils.js`](static/js/utils.js) provides shared modal and error utilities, HTML text escaping, and date formatting for dynamically appended posts.
-- [`pyproject.toml`](pyproject.toml) declares FastAPI, `sqlalchemy[asyncio]`, `aiosqlite`, `pwdlib[argon2]`, `pyjwt`, `pydantic-settings`, `pillow`, `aiosmtplib`, and the `main:app` entry point. [`uv.lock`](uv.lock) records the resolved dependencies.
+- [`pyproject.toml`](pyproject.toml) declares FastAPI, `sqlalchemy[asyncio]`, `psycopg[binary]`, `alembic`, `aiosqlite`, `pwdlib[argon2]`, `pyjwt`, `pydantic-settings`, `pillow`, `aiosmtplib`, and the `main:app` entry point. [`uv.lock`](uv.lock) records the resolved dependencies.
 
 ## Modular routing
 
@@ -234,8 +298,8 @@ For example, `@router.get("")` in `users.py` registers `GET /api/users`, and `@r
 
 ## Async database access
 
-- The database URL is `sqlite+aiosqlite:///./blog.db`. The engine uses `create_async_engine`, and `AsyncSessionLocal` uses `async_sessionmaker` with `expire_on_commit=False` so loaded attributes remain available after a commit.
-- During startup, the lifespan context manager opens an async connection and calls `await conn.run_sync(Base.metadata.create_all)`. During shutdown, it calls `await engine.dispose()`.
+- The engine uses `create_async_engine(settings.database_url)`, and `AsyncSessionLocal` uses `async_sessionmaker` with `expire_on_commit=False` so loaded attributes remain available after a commit.
+- Alembic applies schema changes separately from the application lifecycle. During shutdown, the lifespan context manager calls `await engine.dispose()`.
 - Route handlers use `async def` and receive an `AsyncSession` through `Depends(get_db)`. Database operations such as `execute`, `commit`, `refresh`, and `delete` are awaited. Calls such as `db.add()` and `result.scalars().all()` remain synchronous.
 
 ### Loading related authors
